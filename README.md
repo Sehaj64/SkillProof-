@@ -1,85 +1,42 @@
-# 🛡️ SkillProof AI: Claim-to-Proof Agent
+# SkillProof AI — Claim-to-Proof Assessment
 
-> A resume tells you what someone claims to know — not how well they actually know it.
+SkillProof is a Streamlit prototype built for the Deccan AI Catalyst 2026 Hackathon. It compares a job description with resume evidence, interviews candidates on selected skills, surfaces possible gaps, and produces a structured learning roadmap.
 
-**SkillProof AI** is a production-minded talent assessment engine built for the Deccan AI Catalyst 2026 Hackathon. It conversationally assesses real proficiency, identifies gaps, and generates a personalized learning plan focused on adjacent skills.
+**[Live app](https://aiagent0.streamlit.app/)** · [Demo video](https://www.loom.com/share/83e6136416f2475b91af3ea8d307d8dd)
 
-## 🚀 The "Why" and The Business ROI
-We built this agent to solve measurable business problems:
-1. **Cost Reduction**: Replaces expensive manual resume screening and 1st-round technical screening.
-2. **Accuracy Lift**: Moves away from "vibe-checks" and keyword matching to actual **conversational proof** using Senior Architect level scenarios.
-3. **Workflow Throughput**: Automatically generates a Claim-to-Proof Ledger and a concrete Learning Roadmap, enabling hiring managers to make fast, evidence-backed decisions.
+## Low-credit workflow
 
-## 🏗️ Architecture & Scoring Logic
+1. Upload or paste a JD and resume, or run the built-in sample.
+2. Extract skills locally. Up to five interview skills are prioritized.
+3. Start the local interview (works without API keys).
+4. Score the conversation and inspect the claim-to-proof ledger, local roadmap and Markdown report.
+5. Optionally enable Gemini assistance for contextual questions and one batched answer audit. Gemini-generated roadmaps and reviewer notes require explicit clicks.
 
-The system is built on an **Agentic AI** framework utilizing `gemini-3-pro-preview` acting as a Technical Architect.
+Local mode costs **zero Gemini requests**. The optional Gemini interview makes at most five question requests plus one batch audit per completed five-question run, excluding deliberate restarts and separately requested roadmap/reviewer calls. Questions and audit results are retained in session state. Provider errors fall back to the local workflow.
 
-```mermaid
-graph TD;
-    A[Upload JD & Resume] --> B[AI-Powered Extraction Engine]
-    B --> C{Seniority & Domain Detector}
-    C -->|Junior/Mid/Senior| D[Relative Complexity Logic]
-    D --> E[Technical Interviewer Agent]
-    E -->|Architect Scenario| F[Candidate Answer]
-    F --> G[Technical Auditor Agent]
-    G -->|Vague Answer| H[Identify Risk Signals]
-    G -->|Strong Answer| I[Verify Technical Proof]
-    H --> J[100-Point Scoring Rubric]
-    I --> J
-    J --> K[AI-Verified Claim-to-Proof Ledger]
-    J --> L[Technical Mentor Agent]
-    L --> M[Personalized Learning Plan]
+## Scoring
+
+The component caps sum to exactly 100:
+- Resume evidence: 25
+- Answer quality: 45
+- Practical depth: 20
+- Evidence clarity/confidence: 10
+
+Scores are heuristic or AI-assisted indicators, **not validated measures of job performance**. Resume claims, spoken/written answers, and AI judgments are not independently verified proof. Human reviewers should check artifacts and source evidence; do not use scores as an automatic hiring decision. The ROI dashboard uses user-configured assumptions and reports answer coverage, not unmeasured accuracy gains.
+
+## Setup
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
 ```
 
-### 🧠 The Scoring Logic (100-Point Rubric)
-Instead of a simple rating, SkillProof uses a rigorous **Technical Rubric**:
-- **Resume Evidence (Max 25):** Mapping claims to verifiable technical signals.
-- **Answer Quality (Max 45):** Technical accuracy, specific tool mentions, and scale metrics.
-- **Practical Depth (Max 20):** Evidence of tradeoffs and failure handling.
-- **Confidence (Max 10):** Communication certainty and professional clarity.
+Optional: set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in the environment or Streamlit secrets for Gemini assistance. The configured default model is Gemini 2.5 Flash. Do not commit secrets. Only submit consented or synthetic data: optional AI requests send limited skill, resume evidence and answer context to Google.
 
-## ✨ Key Features
-- **Intelligent Extraction**: Uses Gemini 3 Pro for mapping complex technical requirements from JDs to Resumes.
-- **Relative Difficulty**: Automatically detects seniority (Junior/Mid/Senior) and adjusts interview depth.
-- **Claim-to-Proof Ledger**: A transparent, audited trail showing which technical claims were proven or flagged as risks.
-- **Zero-to-Expert Roadmaps**: Generates project-based learning plans tailored to specific gaps identified in the interview.
+## Tests
 
-## 💻 Local Setup Instructions
+```bash
+python -m unittest discover -s tests -p 'test_low_credit.py'
+```
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/Sehaj64/SkillProof-.git
-   cd SkillProof-
-   ```
-
-2. **Install requirements:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. **Set your Gemini API Key:**
-   (Required for Gemini-generated interview questions and the AI-personalized learning roadmap.)
-   ```bash
-   export GEMINI_API_KEY="your_api_key_here"
-   ```
-   On Streamlit Cloud, add the same key as `GEMINI_API_KEY` or `GOOGLE_API_KEY` in App settings -> Secrets.
-
-4. **Run the App:**
-   ```bash
-   streamlit run app.py
-   ```
-
-## 🎥 Demo Video
-https://www.loom.com/share/83e6136416f2475b91af3ea8d307d8dd
-
-## Live Link
-https://aiagent0.streamlit.app/
-
-## 📁 Sample Inputs & Outputs
-Included in the `sample-data/` folder:
-- `sample-jd.txt`: Senior AI Engineer JD
-- `sample-resume.txt`: High-impact candidate resume
-- *Outputs are generated dynamically in the UI tabs (Gap Analysis, Learning Plan).*
-
----
-Built with ⚡ for Deccan AI Catalyst 2026.
+These tests exercise local rubric bounds, a sample assessment, answer coverage and mocked batched audits without consuming API quota. Live provider behavior is not covered by these tests.
