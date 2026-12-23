@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import math
+from typing import Any
 
 from skillproof.extraction import evidence_quality, extract_candidates, normalize
 from skillproof.models import Assessment, Question, ScoredAssessment, SkillCandidate, SkillResult
@@ -249,14 +251,18 @@ def score_answer(text: str, signals: tuple[str, ...], ai_scores: dict[str, Any] 
     if not cleaned:
         return 0, 0, 0, ["no_answer"]
 
-    # If AI scores are provided, use them as they are much more professional and context-aware
+    # Malformed model output must not become a zero or out-of-range score.
     if ai_scores:
-        return (
-            ai_scores.get("assessment_score", 0),
-            ai_scores.get("depth_score", 0),
-            ai_scores.get("confidence_score", 0),
-            ai_scores.get("reason_codes", ["ai_audit_complete"])
-        )
+        caps = {"assessment_score": 45, "depth_score": 20, "confidence_score": 10}
+        try:
+            values = [ai_scores[k] for k in caps]
+            if all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= cap for v, cap in zip(values, caps.values())):
+                reasons = ai_scores.get("reason_codes", [])
+                if not isinstance(reasons, list):
+                    reasons = []
+                return (*(round(v) for v in values), ["ai_audit_complete"] + [str(x)[:100] for x in reasons if isinstance(x, str)][:6])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
 
     words = cleaned.split()
     reason_codes: list[str] = []
@@ -320,7 +326,7 @@ def score_answer(text: str, signals: tuple[str, ...], ai_scores: dict[str, Any] 
     )
 
     depth = min(
-        25, # Increased max depth from 20 to 25
+        20,
         depth_hits * 4
         + min(8, signal_hits * 3)
         + (4 if "because" in cleaned else 0)
@@ -349,7 +355,7 @@ def score_answer(text: str, signals: tuple[str, ...], ai_scores: dict[str, Any] 
     if weak_penalty:
         reason_codes.append("low_confidence_language")
 
-    return assessment, depth, confidence, reason_codes
+    return assessment, depth, confidence, ["local_heuristic"] + reason_codes
 
 
 def classify(score: int) -> str:
@@ -492,7 +498,7 @@ def score_assessment(assessment: Assessment, answers: dict[str, str], ai_audit_r
     return ScoredAssessment(
         skill_results=results,
         overall_score=overall,
-        recommendation=recommendation(overall, results),
+        recommendation=("Preliminary resume evidence only; complete the assessment before drawing conclusions." if not any(v.strip() for v in answers.values()) else recommendation(overall, results)),
         strongest_skills=strongest,
         highest_risks=risks[:5],
     )
