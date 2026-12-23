@@ -1,42 +1,31 @@
 from __future__ import annotations
 
-import importlib
+import hashlib
 import os
 
 import streamlit as st
 
 from skillproof.ai_assist import (
-    DEFAULT_ENDPOINT,
-    DEFAULT_MODEL,
-    GEMINI_ENDPOINT,
     GEMINI_MODEL,
-    OPENROUTER_ENDPOINT,
-    OPENROUTER_MODEL,
-    generate_adaptive_follow_up,
+    GEMINI_ENDPOINT,
+    GeminiError,
     generate_ai_review,
-    generate_assessment_question,
+    generate_batch_answer_audit,
+    generate_batch_questions,
     generate_personalized_learning_plan,
+    test_gemini_connection,
 )
 import skillproof.assessment as assessment_engine
-import skillproof.extraction as extraction_engine
 import skillproof.file_readers as file_readers
 import skillproof.report as report_engine
 import skillproof.sample_data as sample_data
 
 
-file_readers = importlib.reload(file_readers)
-assessment_engine = importlib.reload(assessment_engine)
-extraction_engine = importlib.reload(extraction_engine)
-report_engine = importlib.reload(report_engine)
-sample_data = importlib.reload(sample_data)
 answer_key = assessment_engine.answer_key
 build_assessment = assessment_engine.build_assessment
 contextual_question_prompt = assessment_engine.contextual_question_prompt
-contextual_follow_up_prompt = assessment_engine.contextual_follow_up_prompt
-follow_up_key = assessment_engine.follow_up_key
-follow_up_prompt = assessment_engine.follow_up_prompt
 score_assessment = assessment_engine.score_assessment
-accuracy_lift_estimate = report_engine.accuracy_lift_estimate
+assessment_coverage = report_engine.assessment_coverage
 build_markdown_report = report_engine.build_markdown_report
 evidence_status = report_engine.evidence_status
 executive_summary = report_engine.executive_summary
@@ -54,6 +43,7 @@ UPLOAD_TYPES = file_readers.supported_upload_types()
 FORMAT_LABEL = "PDF, DOCX, TXT/MD, CSV, or XLSX"
 MAX_INTERVIEW_SKILLS = 5
 QUESTIONS_PER_INTERVIEW_SKILL = 1
+GEMINI_SESSION_LIMIT = 10
 INTERVIEW_CRITICALITY_ORDER = {"High": 0, "Medium": 1, "Resume-only": 2}
 
 
@@ -61,6 +51,7 @@ st.set_page_config(
     page_title="SkillProof AI",
     page_icon="SP",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 
@@ -144,12 +135,33 @@ def ensure_state() -> None:
         "ai_learning_plan": [],
         "ai_learning_plan_error": "",
         "ai_audit_results": {},
+        "ai_enabled": False,
+        "gemini_session_key": "",
+        "gemini_request_count": 0,
+        "gemini_config_id": "",
+        "gemini_status": "not_tested",
+        "gemini_error": "",
+        "gemini_blocked": False,
+        "generated_question_count": 0,
+        "question_set_signature": None,
+        "gemini_audited_count": 0,
+
+        "audit_signature": None,
+        "plan_signature": None,
+        "uploaded_digests": {},
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
 
 
 def clear_conversation() -> None:
+    st.session_state.ai_audit_results = {}
+    st.session_state.gemini_audited_count = 0
+    st.session_state.audit_signature = None
+    st.session_state.ai_review = ""
+    st.session_state.ai_learning_plan = []
+    st.session_state.ai_learning_plan_error = ""
+    st.session_state.plan_signature = None
     st.session_state.chat_messages = []
     st.session_state.conversation_started = False
     st.session_state.conversation_complete = False
@@ -159,6 +171,8 @@ def clear_conversation() -> None:
     st.session_state.llm_question_cache = {}
     st.session_state.llm_follow_up_cache = {}
     st.session_state.llm_question_notes = {}
+    st.session_state.generated_question_count = 0
+    st.session_state.question_set_signature = None
 
 
 def limit_assessment_for_interview() -> None:
@@ -205,28 +219,10 @@ def run_sample() -> None:
 
 
 def analyze_inputs() -> None:
-    api_key, _, _ = gemini_ai_config()
-    if api_key:
-        with st.spinner("🔍 Analyzing Skills with Gemini..."):
-             skills = extraction_engine.extract_candidates_ai(
-                st.session_state.jd_text,
-                st.session_state.resume_text,
-                api_key
-            )
-             # Wrap the results in a proper Assessment object
-             from skillproof.models import Assessment
-             st.session_state.assessment = Assessment(
-                 jd_text=st.session_state.jd_text,
-                 resume_text=st.session_state.resume_text,
-                 skills=skills,
-                 seniority=assessment_engine.detect_seniority(st.session_state.jd_text)
-             )
-    else:
-        st.session_state.assessment = build_assessment(
-            st.session_state.jd_text,
-            st.session_state.resume_text,
-        )
-    
+    # Local extraction is fast, deterministic, and never sends the full resume to an API.
+    st.session_state.assessment = build_assessment(
+        st.session_state.jd_text, st.session_state.resume_text
+    )
     limit_assessment_for_interview()
     st.session_state.scored = None
     st.session_state.answers = {}
@@ -237,41 +233,40 @@ def score_current_assessment() -> None:
     api_key, endpoint, model = gemini_ai_config()
     assessment = st.session_state.assessment
     answers = st.session_state.answers
-
-    # If API key is available, run a 'Smart AI Audit' of the answers
-    if api_key and assessment and answers:
-        with st.spinner("🤖 Smart AI Audit: Calibrating technical accuracy..."):
-            for skill in assessment.skills:
-                for question in skill.questions:
-                    key = answer_key(skill.name, question.prompt)
-                    if key in answers and key not in st.session_state.ai_audit_results:
-                        try:
-                            # Get the displayed question text for context
-                            # (We use fallback here as it matches the base context)
-                            displayed = contextual_question_prompt(skill, question)
-                            
-                            audit = generate_ai_answer_audit(
-                                skill,
-                                question,
-                                displayed,
-                                answers[key],
-                                api_key,
-                                endpoint,
-                                model,
-                                assessment.seniority
-                            )
-                            st.session_state.ai_audit_results[key] = audit
-                        except Exception:
-                            pass # Fallback to heuristic scoring if AI fails
-
-    st.session_state.scored = score_assessment(
-        st.session_state.assessment,
-        st.session_state.answers,
-        st.session_state.ai_audit_results
+    if not assessment:
+        return
+    entries = []
+    for skill in assessment.skills:
+        for question in skill.questions:
+            key = answer_key(skill.name, question.prompt)
+            if answers.get(key, "").strip():
+                entries.append((key, skill, question, get_display_question(skill, question), answers[key]))
+    signature = (
+        st.session_state.gemini_config_id,
+        tuple((key, displayed, answer) for key, _, _, displayed, answer in entries),
     )
-    st.session_state.ai_review = ""
-    st.session_state.ai_learning_plan = []
-    st.session_state.ai_learning_plan_error = ""
+    if api_key and st.session_state.ai_enabled and entries:
+        if signature != st.session_state.audit_signature:
+            st.session_state.ai_audit_results = {}
+            st.session_state.audit_signature = signature
+            try:
+                with st.spinner("Gemini is auditing all answers in one request..."):
+                    st.session_state.ai_audit_results = run_gemini(
+                        lambda: generate_batch_answer_audit(entries, api_key, model, assessment.seniority)
+                    )
+            except GeminiError as error:
+                st.warning(f"{error} Showing local rubric scores instead.")
+    else:
+        st.session_state.ai_audit_results = {}
+        st.session_state.audit_signature = None
+    st.session_state.gemini_audited_count = len(st.session_state.ai_audit_results)
+    previous = st.session_state.scored
+    st.session_state.scored = score_assessment(assessment, answers, st.session_state.ai_audit_results)
+    if previous != st.session_state.scored:
+        st.session_state.ai_review = ""
+        st.session_state.ai_learning_plan = []
+        st.session_state.ai_learning_plan_error = ""
+        st.session_state.plan_signature = None
 
 
 def secret_value(*names: str) -> str:
@@ -290,9 +285,18 @@ def secret_value(*names: str) -> str:
 
 def apply_upload(target_key: str, uploaded_file) -> None:
     if uploaded_file is None:
+        st.session_state.uploaded_digests.pop(target_key, None)
         return
-    text = file_readers.read_uploaded_file(uploaded_file)
+    digest = (uploaded_file.name, hashlib.sha256(uploaded_file.getvalue()).hexdigest())
+    if st.session_state.uploaded_digests.get(target_key) == digest:
+        return
+    try:
+        text = file_readers.read_uploaded_file(uploaded_file)
+    except Exception:
+        st.warning("Could not parse this file. Please paste the document text.")
+        return
     if text:
+        st.session_state.uploaded_digests[target_key] = digest
         st.session_state[target_key] = text
         st.caption(f"Parsed {len(text):,} characters from {uploaded_file.name}.")
     else:
@@ -356,82 +360,87 @@ def question_cache_key(skill, question) -> str:
 
 
 def gemini_ai_config() -> tuple[str, str, str]:
-    return secret_value("GEMINI_API_KEY", "GOOGLE_API_KEY"), GEMINI_ENDPOINT, GEMINI_MODEL
+    # User-provided key stays in this session; hosted secrets remain server-side.
+    key = st.session_state.get("gemini_session_key", "").strip() or secret_value("GEMINI_API_KEY", "GOOGLE_API_KEY").strip()
+    model = st.session_state.get("gemini_model_control") or secret_value("GEMINI_MODEL") or GEMINI_MODEL
+    model = model.strip()
+    if model in ("gemini-2.5-flash", "models/gemini-2.5-flash"):
+        model = GEMINI_MODEL
+    return key, GEMINI_ENDPOINT, model
 
 
-    return f"AI mode: Gemini active ({model})"
+def sync_gemini_config() -> None:
+    key, _, model = gemini_ai_config()
+    identity = hashlib.sha256(f"{key}::{model}".encode()).hexdigest()
+    if identity != st.session_state.gemini_config_id:
+        st.session_state.gemini_config_id = identity
+        st.session_state.gemini_status = "not_tested"
+        st.session_state.gemini_error = ""
+        st.session_state.gemini_blocked = False
+        st.session_state.audit_signature = None
+        st.session_state.ai_review = ""
+        st.session_state.ai_learning_plan = []
+        st.session_state.plan_signature = None
 
 
-def recent_interview_turns(limit: int = 8) -> list[dict[str, str]]:
-    turns = []
-    for message in st.session_state.chat_messages[-limit:]:
-        turns.append(
-            {
-                "role": str(message.get("role", "")),
-                "content": str(message.get("content", ""))[:900],
-            }
-        )
-    return turns
+def run_gemini(action, *, allow_retry: bool = False):
+    """One intentional request per action, with no background retry or provider loops."""
+    if st.session_state.gemini_request_count >= GEMINI_SESSION_LIMIT:
+        raise GeminiError("budget", "This session has reached its Gemini request limit; use local mode.")
+    if st.session_state.gemini_blocked and not allow_retry:
+        raise GeminiError("blocked", "Gemini is paused after an API error. Test the connection in the sidebar to retry.")
+    st.session_state.gemini_request_count += 1
+    try:
+        result = action()
+    except GeminiError as error:
+        st.session_state.gemini_status = "failed"
+        st.session_state.gemini_error = str(error)
+        st.session_state.gemini_blocked = error.code in {"auth", "quota", "model", "request", "network", "service", "http"}
+        raise
+    except Exception:
+        st.session_state.gemini_status = "failed"
+        st.session_state.gemini_error = "Gemini could not complete the request."
+        raise GeminiError("response", st.session_state.gemini_error) from None
+    st.session_state.gemini_status = "connected"
+    st.session_state.gemini_error = ""
+    st.session_state.gemini_blocked = False
+    return result
+
+
+def prepare_interview_questions() -> None:
+    assessment = st.session_state.assessment
+    api_key, _, model = gemini_ai_config()
+    ai_requested = bool(api_key and st.session_state.ai_enabled)
+    entries = [
+        (question_cache_key(skill, question), skill, question)
+        for skill in assessment.skills
+        for question in skill.questions
+    ]
+    signature = (st.session_state.gemini_config_id if ai_requested else "local", tuple(x[0] for x in entries))
+    if st.session_state.question_set_signature == signature and st.session_state.llm_question_cache:
+        return
+    st.session_state.question_set_signature = signature
+    st.session_state.llm_question_notes = {}
+    local_questions = {
+        key: contextual_question_prompt(skill, question)
+        for key, skill, question in entries
+    }
+    generated = {}
+    if ai_requested and entries:
+        try:
+            with st.spinner("Gemini is preparing your complete interview in one request..."):
+                generated = run_gemini(lambda: generate_batch_questions(entries, api_key, model, assessment.seniority))
+        except GeminiError as error:
+            st.session_state.llm_question_notes["error"] = str(error)
+    st.session_state.generated_question_count = len(generated)
+    st.session_state.llm_question_cache = {**local_questions, **generated}
+    if ai_requested and len(generated) < len(local_questions):
+        st.session_state.llm_question_notes.setdefault("fallback", "Local questions filled the remaining skills.")
 
 
 def get_display_question(skill, question) -> str:
-    # DISABLE CACHE: Force a fresh, unique question from Gemini every time
-    fallback = contextual_question_prompt(skill, question)
-    api_key, endpoint, model = gemini_ai_config()
-    
-    if not api_key:
-        st.session_state.llm_question_notes[answer_key(skill.name, question.prompt)] = "Gemini not configured"
-        return fallback
-
-    seniority = st.session_state.assessment.seniority if st.session_state.assessment else "Mid-Level"
-
-    try:
-        generated = generate_assessment_question(
-            skill,
-            question,
-            api_key,
-            endpoint,
-            model,
-            seniority,
-            recent_interview_turns(),
-        )
-        return generated["question"]
-    except Exception as error:
-        return fallback
-
-
-def get_display_follow_up(skill, question, answer_text: str) -> str:
-    key = f"{question_cache_key(skill, question)}::{len(answer_text)}::{hash(answer_text)}"
-    if key in st.session_state.llm_follow_up_cache:
-        return st.session_state.llm_follow_up_cache[key]
-
-    displayed_question = get_display_question(skill, question)
-    fallback = contextual_follow_up_prompt(skill, question, answer_text)
-
-    api_key, endpoint, model = gemini_ai_config()
-    if not api_key:
-        return fallback
-
-    seniority = st.session_state.assessment.seniority if st.session_state.assessment else "Mid-Level"
-
-    try:
-        generated = generate_adaptive_follow_up(
-            skill,
-            question,
-            displayed_question,
-            answer_text,
-            api_key,
-            endpoint,
-            model,
-            seniority
-        )
-        feedback = generated.get("response_feedback", "").strip()
-        follow_up = generated["follow_up"].strip()
-        message = f"{feedback}\n\n{follow_up}" if feedback else follow_up
-        st.session_state.llm_follow_up_cache[key] = message
-        return message
-    except Exception:
-        return f"Thanks. I want to make that answer easier to verify.\n\n{fallback}"
+    key = question_cache_key(skill, question)
+    return st.session_state.llm_question_cache.get(key, contextual_question_prompt(skill, question))
 
 
 def main_question_message(skill, question) -> str:
@@ -464,14 +473,23 @@ def conversation_progress() -> str:
 
 
 def start_live_conversation() -> None:
+    cached = st.session_state.llm_question_cache.copy()
+    notes = st.session_state.llm_question_notes.copy()
+    previous_signature = st.session_state.question_set_signature
+    generated_count = st.session_state.generated_question_count
     clear_conversation()
     if not st.session_state.assessment:
         return
-    api_key, _, _ = gemini_ai_config()
-    if not api_key:
-        return
-
+    st.session_state.llm_question_cache = cached
+    st.session_state.llm_question_notes = notes
+    st.session_state.question_set_signature = previous_signature
+    st.session_state.generated_question_count = generated_count
+    st.session_state.answers = {}
+    st.session_state.scored = None
     limit_assessment_for_interview()
+    if not st.session_state.assessment.skills:
+        return
+    prepare_interview_questions()
     st.session_state.conversation_started = True
     skill, question = current_conversation_item()
     if skill and question:
@@ -480,7 +498,7 @@ def start_live_conversation() -> None:
 
 def move_to_next_question() -> None:
     assessment = st.session_state.assessment
-    if not assessment:
+    if not assessment or not st.session_state.conversation_started or st.session_state.conversation_complete:
         return
 
     # Force move to next skill (1 question per skill)
@@ -490,7 +508,7 @@ def move_to_next_question() -> None:
     if st.session_state.conversation_skill_index >= len(assessment.skills):
         st.session_state.conversation_complete = True
         add_assistant_message(
-            "The technical assessment is complete. Click **Score conversation** to see your verified results and ROI analysis."
+            "The assessment is complete. Click **Score conversation** for provisional rubric scores and the learning plan."
         )
         return
 
@@ -508,6 +526,7 @@ def handle_chat_reply(reply: str) -> None:
         return
 
     add_user_message(reply)
+    st.session_state.scored = None
     
     # Record answer and move to next skill immediately
     st.session_state.answers[answer_key(skill.name, question.prompt)] = reply
@@ -524,36 +543,41 @@ def render_skill_conversation() -> None:
     limit_assessment_for_interview()
     assessment = st.session_state.assessment
 
-    st.info(f"⚡ **Current Protocol:** {conversation_progress()}. Answer with technical proof to unlock your validated roadmap.")
+    st.info(f"⚡ **Current Protocol:** {conversation_progress()}. Answer with specific technical examples to build a provisional roadmap.")
 
     st.markdown(
-        '<div class="section-note">SkillProof interviews one skill at a time. Questions are generated based on the JD, resume evidence, and previous answers.</div>',
+        '<div class="section-note">SkillProof interviews one skill at a time. Questions are tailored to the JD and resume evidence. Gemini mode generates the full question set in one request.</div>',
         unsafe_allow_html=True,
     )
     live_api_key, live_endpoint, live_model = gemini_ai_config()
-    gemini_ready = bool(live_api_key)
+    gemini_ready = bool(live_api_key and st.session_state.ai_enabled)
     with st.expander("Question engine", expanded=False):
-        st.write("Engine: Gemini")
+        st.write("Engine: Gemini-assisted" if gemini_ready else "Engine: local rubric (no API calls)")
+
+    if st.session_state.conversation_started:
+        st.caption(f"Gemini questions: {st.session_state.generated_question_count}/{len(assessment.skills)} | AI-audited answers: {st.session_state.gemini_audited_count}")
+    if st.session_state.llm_question_notes:
+        st.warning(" ".join(st.session_state.llm_question_notes.values()))
 
     st.caption(conversation_progress())
     col_a, col_b, col_c, col_d = st.columns([1, 1, 1, 1])
     with col_a:
-        if st.button("Start live assessment", type="primary", disabled=not gemini_ready):
+        if st.button("Start live assessment", type="primary", disabled=not bool(assessment.skills)):
             start_live_conversation()
             st.rerun()
     with col_b:
-        if st.button("Skip to next question"):
+        if st.button("Skip to next question", disabled=not st.session_state.conversation_started or st.session_state.conversation_complete):
             move_to_next_question()
             st.rerun()
     with col_c:
-        if st.button("Restart chat"):
+        if st.button("Restart chat", disabled=not bool(assessment.skills)):
             start_live_conversation()
             st.rerun()
     with col_d:
-        score_disabled = not st.session_state.conversation_started
+        score_disabled = not st.session_state.conversation_complete
         if st.button("Score conversation", type="primary", disabled=score_disabled):
             score_current_assessment()
-            st.success("Assessment scored. Reports are unlocked.")
+            st.success(f"Assessment scored. Gemini audited {st.session_state.gemini_audited_count} answer(s); local scoring covers the remainder.")
 
     if not st.session_state.conversation_started:
         st.info("Click **Start live assessment** to begin the back-and-forth interview.")
@@ -565,7 +589,7 @@ def render_skill_conversation() -> None:
     if st.session_state.conversation_complete:
         st.success("Conversation complete. Score it to generate the report.")
 
-    reply = st.chat_input("Reply to SkillProof AI...", disabled=not gemini_ready)
+    reply = st.chat_input("Reply to SkillProof AI...", disabled=not st.session_state.conversation_started or st.session_state.conversation_complete)
     if reply:
         if not st.session_state.conversation_started:
             start_live_conversation()
@@ -578,42 +602,64 @@ def render_skill_conversation() -> None:
 
 def render_ai_learning_plan(plans: list[dict]) -> None:
     for plan in plans:
-        title = plan.get("skill") or "Skill"
-        priority = plan.get("priority") or "Priority"
-        hours = plan.get("estimated_hours") or "time estimate"
-        
-        # High-impact card UI
-        st.markdown(f"""
-        <div style="border-left: 5px solid #2563eb; padding: 15px; background: #f1f5f9; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);">
-            <h3 style="margin:0; color:#1e3a8a;">🚀 {title} Roadmap</h3>
-            <p style="margin:5px 0; font-weight:bold; color:#1e40af;">{priority} Priority | Estimated: {hours}</p>
-            <div style="background:white; padding:15px; border-radius:5px; margin-top:10px; border: 1px solid #e2e8f0;">
-                <p style="margin-bottom:8px; color:#b91c1c;"><b>⚠️ Gap Analysis:</b> {plan.get('gap_analysis', 'Technical verification required.')}</p>
-                <p style="margin-bottom:8px;"><b>🎯 Target Level:</b> {plan.get('target_level')}</p>
-                <hr style="margin:15px 0; border:0; border-top: 1px solid #e2e8f0;">
-                <p style="margin-bottom:12px;"><b>🛠️ Proof Artifact (Mandatory Project):</b> <br><code style="color:#d97706; font-size:1.1em; background:#fff7ed; padding:4px 8px; border-radius:4px; display:block; margin-top:5px; border:1px dashed #fed7aa;">{plan.get('proof_artifact')}</code></p>
-                <p style="margin-bottom:8px;"><b>📚 Recommended Resources:</b><br>{' • '.join(plan.get('course_path', []))}</p>
-                <div style="background:#f8fafc; padding:10px; border-radius:4px; border: 1px solid #f1f5f9;">
-                    <p style="margin:0; font-size:0.9em; color:#64748b;"><b>📝 Final Verification Challenge:</b><br><i>"{plan.get('retest_prompt')}"</i></p>
-                </div>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader(str(plan.get("skill", "Skill")) + " roadmap")
+            for field in ("priority", "estimated_hours", "gap_analysis", "target_level", "proof_artifact", "retest_prompt"):
+                if plan.get(field):
+                    st.write(field.replace("_", " ").title() + ": " + str(plan[field]))
+            if isinstance(plan.get("course_path"), list):
+                for item in plan["course_path"]:
+                    st.write(str(item))
 
 
 ensure_state()
 
 with st.sidebar:
-    st.markdown("### 🤖 Engine Status")
-    api_key, _, model = gemini_ai_config()
-    if api_key:
-        st.success(f"● Gemini Active")
-        st.caption(f"Model: {model}")
-        st.info("The AI is dynamically analyzing your resume to generate unique questions.")
+    st.markdown("### Assessment engine")
+    st.checkbox("Enable Gemini assistance", key="ai_enabled", help="Opt in to send selected skill context and answers to Gemini.")
+    with st.expander("Gemini settings", expanded=bool(st.session_state.ai_enabled)):
+        st.text_input(
+            "Gemini API key (optional if hosted key exists)",
+            type="password",
+            key="gemini_session_key",
+            help="Used only in this session. Leave blank to use the server's configured key."
+        )
+        st.text_input(
+            "Gemini model ID",
+            key="gemini_model_control",
+            value=secret_value("GEMINI_MODEL") or GEMINI_MODEL,
+            help="Use a text-generation model that your API project supports."
+        )
+        sync_gemini_config()
+        api_key, _, model = gemini_ai_config()
+        st.caption("A connection test sends only a tiny synthetic JSON prompt to Gemini.")
+        if st.button("Test Gemini connection", disabled=not bool(api_key)):
+            try:
+                with st.spinner("Checking Gemini..."):
+                    run_gemini(lambda: test_gemini_connection(api_key, model), allow_retry=True)
+                if not st.session_state.ai_audit_results:
+                    st.session_state.audit_signature = None
+                # Failed question sets may be explicitly regenerated after a successful test.
+                if st.session_state.llm_question_notes:
+                    st.session_state.question_set_signature = None
+                st.success("Gemini generation test passed.")
+            except GeminiError as error:
+                st.warning(str(error))
+    if not api_key:
+        st.info("Local mode is available. Enter a Gemini API key or configure GEMINI_API_KEY in Streamlit secrets.")
+    elif st.session_state.gemini_status == "connected":
+        st.success("Gemini responded successfully")
+    elif st.session_state.gemini_status == "failed":
+        st.warning(st.session_state.gemini_error)
     else:
-        st.warning("○ Static Fallback")
-        st.caption("No API Key detected.")
-        st.info("Add GEMINI_API_KEY to see the AI generate custom questions.")
+        st.info("Key configured. Gemini has not been tested this session.")
+    st.caption(f"Model in use: {model}")
+    st.caption(f"Session request attempts: {st.session_state.gemini_request_count}/{GEMINI_SESSION_LIMIT}")
+    if not st.session_state.ai_enabled:
+        st.caption("Local interview mode selected (zero Gemini requests).")
+    else:
+        st.caption("Gemini interview: one question-set request + one answer audit. Optional roadmap/review use extra requests.")
+    st.caption("Only submit synthetic or consented candidate data. Selected evidence and answers may be sent to Google when you choose Gemini features.")
     st.markdown("---")
 
 st.markdown(
@@ -661,20 +707,20 @@ with tabs[0]:
         st.markdown("**Job Description**")
         jd_file = st.file_uploader(f"Upload JD as {FORMAT_LABEL}", type=UPLOAD_TYPES, key="jd_upload")
         apply_upload("jd_text", jd_file)
-        st.session_state.jd_text = st.text_area(
-            "Paste or edit job description",
-            value=st.session_state.jd_text,
-            height=340,
-        )
+        st.text_area("Paste or edit job description", key="jd_text", height=340)
     with right:
         st.markdown("**Candidate Resume**")
         resume_file = st.file_uploader(f"Upload resume as {FORMAT_LABEL}", type=UPLOAD_TYPES, key="resume_upload")
         apply_upload("resume_text", resume_file)
-        st.session_state.resume_text = st.text_area(
-            "Paste or edit candidate resume",
-            value=st.session_state.resume_text,
-            height=340,
-        )
+        st.text_area("Paste or edit candidate resume", key="resume_text", height=340)
+
+    current_assessment = st.session_state.assessment
+    if current_assessment and (st.session_state.jd_text != current_assessment.jd_text or st.session_state.resume_text != current_assessment.resume_text):
+        st.session_state.assessment = None
+        st.session_state.answers = {}
+        st.session_state.scored = None
+        clear_conversation()
+        st.info("Inputs changed. Extract skills again to create a fresh assessment.")
 
     if st.button("Extract required skills", type="primary"):
         if not st.session_state.jd_text.strip() or not st.session_state.resume_text.strip():
@@ -704,7 +750,7 @@ with tabs[0]:
                 {
                     "Business workflow": "Manager needs proof, not claims",
                     "Covered by": "Question answers, evidence snippets, score breakdown, reason codes",
-                    "Impact": "Higher accuracy and fewer unstructured review cycles",
+                    "Impact": "Structured review with explicit reason codes",
                 },
             ],
             hide_index=True,
@@ -712,6 +758,8 @@ with tabs[0]:
         )
 
     if st.session_state.assessment:
+        if (st.session_state.jd_text != st.session_state.assessment.jd_text or st.session_state.resume_text != st.session_state.assessment.resume_text):
+            st.warning("Inputs changed. Extract required skills again before using the existing results.")
         st.markdown("**Extracted skill matrix**")
         st.dataframe(skill_matrix_rows(), hide_index=True, use_container_width=True)
 
@@ -765,15 +813,10 @@ with tabs[4]:
             unsafe_allow_html=True,
         )
         
-        api_key, _, _ = gemini_ai_config()
-        if api_key:
-            with st.spinner("🕵️ Running Audit with Gemini..."):
-                try:
-                    audit = generate_ai_review(scored, st.session_state.learning_style, st.session_state.weekly_hours, api_key, GEMINI_ENDPOINT, GEMINI_MODEL)
-                    st.markdown("### 📝 Auditor Verdict")
-                    st.info(audit)
-                except:
-                    st.warning("Summary generation delayed. Showing granular ledger.")
+        st.caption("Scores are provisional indicators, not independent proof of proficiency. A human reviewer should check the original evidence.")
+        if st.session_state.ai_review:
+            st.markdown("### Optional reviewer notes")
+            st.info(st.session_state.ai_review)
 
         st.divider()
         ledger = proof_ledger_rows(scored)
@@ -794,22 +837,7 @@ with tabs[2]:
         if not st.session_state.conversation_complete:
             st.warning("⚠️ This roadmap is based on Resume Claims. Complete the Live Assessment to refine your gaps.")
         
-        # AUTO-TRIGGER GEMINI FOR LEARNING PLAN
-        api_key, endpoint, model = gemini_ai_config()
-        if api_key and not st.session_state.ai_learning_plan and not st.session_state.ai_learning_plan_error:
-            with st.spinner("🧠 Gemini is architecting your personalized roadmap..."):
-                try:
-                    st.session_state.ai_learning_plan = generate_personalized_learning_plan(
-                        scored,
-                        st.session_state.learning_style,
-                        st.session_state.weekly_hours,
-                        api_key,
-                        endpoint,
-                        model,
-                    )
-                except Exception as e:
-                    st.session_state.ai_learning_plan_error = str(e)
-
+        # The local roadmap is always available. AI generation is explicit.
         st.markdown(
             '<div class="section-note">Turns assessment gaps into a practical roadmap: adjacent skills, courses, weekly effort, drills, and proof artifacts.</div>',
             unsafe_allow_html=True,
@@ -833,9 +861,14 @@ with tabs[2]:
                 key="weekly_hours_control",
             )
             st.session_state.weekly_hours = weekly_hours
+        plan_signature = (learning_style, weekly_hours, st.session_state.gemini_config_id)
+        if st.session_state.plan_signature != plan_signature:
+            st.session_state.ai_learning_plan = []
+            st.session_state.ai_learning_plan_error = ""
         with ai_plan_col:
             if st.button(
                 "Generate AI-personalized roadmap",
+                disabled=bool(st.session_state.ai_learning_plan) or not bool(gemini_ai_config()[0]) or not st.session_state.ai_enabled,
                 type="primary",
                 use_container_width=True,
             ):
@@ -847,16 +880,12 @@ with tabs[2]:
                     st.session_state.ai_learning_plan = []
                 else:
                     try:
-                        st.session_state.ai_learning_plan = generate_personalized_learning_plan(
-                            scored,
-                            learning_style,
-                            weekly_hours,
-                            api_key,
-                            endpoint,
-                            model,
-                        )
+                        st.session_state.ai_learning_plan = run_gemini(lambda: generate_personalized_learning_plan(
+                            scored, learning_style, weekly_hours, api_key, endpoint, model,
+                        ))
+                        st.session_state.plan_signature = plan_signature
                         st.session_state.ai_learning_plan_error = ""
-                    except RuntimeError as error:
+                    except GeminiError as error:
                         st.session_state.ai_learning_plan = []
                         st.session_state.ai_learning_plan_error = str(error)
 
@@ -954,7 +983,7 @@ with tabs[5]:
     with r3:
         metric_card("Time saved", f"{roi['monthly_hours_saved']} hrs", "Estimated monthly hours saved.")
     with r4:
-        metric_card("Accuracy improved", f"+{accuracy_lift_estimate(scored)}%", "Estimated lift from evidence and answer coverage.")
+        metric_card("Answer coverage", f"{assessment_coverage(scored)}%", "Share of assessed skills with a non-empty answer; not measured accuracy.")
 
     st.dataframe(
         [
@@ -974,9 +1003,9 @@ with tabs[5]:
                 "Meaning": "Based on candidate volume, time saved, and hourly cost assumptions.",
             },
             {
-                "Metric": "Estimated accuracy improved",
-                "Value": f"+{accuracy_lift_estimate(scored)}%",
-                "Meaning": "Heuristic lift from evidence coverage, answers, and reason codes.",
+                "Metric": "Answer coverage",
+                "Value": f"{assessment_coverage(scored)}%",
+                "Meaning": "Share of skills with an answer recorded.",
             },
         ],
         hide_index=True,
@@ -999,61 +1028,15 @@ with tabs[6]:
             mime="text/markdown",
         )
 
-        with st.expander("Optional AI reviewer"):
-            st.caption(
-                "The app works without an API key. This optional reviewer sends only score summaries, reason codes, and learning-plan rows to Gemini/OpenRouter for calibration notes."
-            )
-            provider = st.selectbox(
-                "Provider",
-                ["Gemini", "OpenRouter", "Custom OpenAI-compatible"],
-                key="export_provider_select"
-            )
-            if provider == "Gemini":
-                default_endpoint = GEMINI_ENDPOINT
-                default_model = GEMINI_MODEL
-                key_names = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
-            elif provider == "OpenRouter":
-                default_endpoint = OPENROUTER_ENDPOINT
-                default_model = OPENROUTER_MODEL
-                key_names = ("OPENROUTER_API_KEY",)
-            else:
-                default_endpoint = DEFAULT_ENDPOINT
-                default_model = DEFAULT_MODEL
-                key_names = ("OPENAI_COMPATIBLE_API_KEY",)
-
-            api_key = st.text_input(
-                "API key",
-                type="password",
-                value="",
-                placeholder="Optional; not stored in the repo",
-            )
-            endpoint = st.text_input(
-                "Endpoint",
-                value=secret_value("OPENAI_COMPATIBLE_URL", "OPENROUTER_URL", "GEMINI_URL") or default_endpoint,
-            )
-            model = st.text_input(
-                "Model",
-                value=secret_value("OPENAI_COMPATIBLE_MODEL", "OPENROUTER_MODEL", "GEMINI_MODEL") or default_model,
-            )
-            if st.button("Generate AI reviewer notes"):
-                resolved_key = api_key or secret_value(*key_names, "OPENAI_COMPATIBLE_API_KEY")
-                if not resolved_key:
-                    st.warning("Add an API key here or in Streamlit secrets to use the optional AI reviewer.")
-                else:
-                    try:
-                        st.session_state.ai_review = generate_ai_review(
-                            scored,
-                            learning_style,
-                            weekly_hours,
-                            resolved_key,
-                            endpoint,
-                            model,
-                        )
-                    except RuntimeError as error:
-                        st.error(str(error))
-
+        with st.expander("Optional Gemini reviewer"):
+            st.caption("Review notes are generated only on request and retained until the assessment changes. Relevant score summaries and evidence snippets are sent to Gemini.")
+            api_key, endpoint, model = gemini_ai_config()
+            if st.button("Generate AI reviewer notes", disabled=not bool(api_key) or not st.session_state.ai_enabled or bool(st.session_state.ai_review)):
+                try:
+                    st.session_state.ai_review = run_gemini(lambda: generate_ai_review(scored, learning_style, weekly_hours, api_key, endpoint, model))
+                except GeminiError as error:
+                    st.warning(f"{error} The local report is still available.")
             if st.session_state.ai_review:
-                st.markdown("**AI reviewer notes**")
                 st.markdown(st.session_state.ai_review)
 
 with tabs[7]:
@@ -1098,10 +1081,11 @@ with tabs[7]:
                     "What it means": f"{roi['throughput_gain']}x more candidates assessed.",
                 },
                 {
-                    "Signal": "Estimated accuracy lift",
-                    "What it means": f"+{accuracy_lift_estimate(scored)}% from evidence coverage.",
+                    "Signal": "Answer coverage",
+                    "What it means": f"{assessment_coverage(scored)}% of skills answered; not validated accuracy.",
                 },
             ],
             hide_index=True,
             use_container_width=True,
         )
+
