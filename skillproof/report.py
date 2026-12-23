@@ -96,14 +96,16 @@ def roi_projection(
     }
 
 
-def accuracy_lift_estimate(scored: ScoredAssessment | None) -> int:
+def assessment_coverage(scored: ScoredAssessment | None) -> int:
+    """Percentage of skills with a recorded answer, not a performance or accuracy metric."""
     if not scored or not scored.skill_results:
         return 0
-    explained = sum(1 for result in scored.skill_results if result.reason_codes)
-    evidenced = sum(1 for result in scored.skill_results if result.resume_evidence_score > 0)
-    assessed = sum(1 for result in scored.skill_results if result.assessment_score > 0)
-    coverage = round(((explained + evidenced + assessed) / (len(scored.skill_results) * 3)) * 100)
-    return min(35, max(8, round(coverage * 0.35)))
+    return round(100 * sum("no_answer" not in result.reason_codes for result in scored.skill_results) / len(scored.skill_results))
+
+
+def accuracy_lift_estimate(scored: ScoredAssessment | None) -> int:
+    """Deprecated: no validated accuracy lift has been measured."""
+    return 0
 
 
 def evidence_status(result: SkillResult) -> str:
@@ -277,7 +279,7 @@ def executive_summary(scored: ScoredAssessment) -> dict[str, str]:
         "Main hiring risk": main_risk,
         "Recommended next action": next_action,
         "Business value": (
-            "Cuts manual claim-checking time, improves assessment accuracy with evidence and reason codes, "
+            "Cuts manual claim-checking time, structures review with evidence and reason codes, "
             "and increases throughput by turning every skill review into a repeatable proof workflow."
         ),
     }
